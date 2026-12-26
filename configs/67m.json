@@ -1,0 +1,13 @@
+{
+  "layout": "CSRCCRASRARC",
+  "dim": 512,
+  "heads": 8,
+  "ff": 2048,
+  "gconv_inner": 768,
+  "max_len": 8192,
+  "rope_base": 500000,
+  "mup_base_dim": null,
+  "mup_base_layers": 12,
+  "tie_embeddings": true,
+  "v1_resid": true
+}

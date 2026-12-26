@@ -1,0 +1,11 @@
+{
+  "layout": "CRCRACRRACRRCRRA",
+  "dim": 768,
+  "heads": 12,
+  "ff": 2048,
+  "gconv_inner": 1152,
+  "max_len": 8192,
+  "rope_base": 500000,
+  "mup_base_dim": 512,
+  "mup_base_layers": 12
+}
