@@ -46,7 +46,8 @@ python train.py --config configs/161m.json --device cuda --precision bf16 \
 This example scores 4,096 next-token targets per update, or 4,096,000 in total. Adjust the batch and sequence length to fit your hardware. The default optimizer uses Muon NS-5 for hidden matrices and AdamW for the remaining parameters. Use `--optimizer adamw` for AdamW throughout. Run `python train.py --help` for all options.
 
 - **Sampling** uses random fixed-length windows with replacement from a memory-mapped stream of little-endian uint16 token IDs. An end-of-document token separates documents. A window can cross that boundary. Every position predicts the next token, including across boundaries. Each file needs at least `seq_len + 1` tokens.
-- **Precision** defaults to FP32. CUDA BF16 autocast keeps the model parameters in FP32. The portable training loop materializes full vocabulary logits. Long contexts can require substantial memory.
+- **Precision** defaults to FP32. CUDA BF16 autocast keeps the model parameters in FP32.
+- **Loss memory** is controlled by `--ce-chunk-rows` (default 1,024). Training and validation project up to this many target positions at a time, averaging the loss over all targets. For two 8,192-token sequences, each BF16 logits tensor takes at most 64 MiB instead of 1 GiB. Other activations and loss intermediates need additional memory. Training recomputes the output projection and cross-entropy during backward for chunked batches. This can cost time and change floating-point rounding. Use `--ce-chunk-rows 0` for the original dense loss.
 - **Logging** writes the settings and input hashes to `run.json`. Each line of `metrics.jsonl` records a step, cumulative targets, base learning rate, training loss, gradient norm before clipping and update time. Validation samples the same seeded windows at each save. The loss is mean cross-entropy in nats per target.
 - **Saving** replaces `latest.pt` atomically at the configured interval and at the final update. Keep enough space for the old and new checkpoints during a save. Use a fresh output directory for each command. Only load trusted training checkpoints.
 
@@ -78,7 +79,7 @@ python train.py --config configs/67m.json --data data/demo.bin --seq-len 32 \
   --steps 10 --resume runs/first-half/latest.pt --out runs/second-half
 ```
 
-Resume restores the model, optimizer, step and random states. Keep the same architecture, device type, precision, data, seed and schedule. To start a new schedule with fresh optimizer state, pass `--weights path/to/model.safetensors` instead. For example, use the downloaded Base weights with `configs/161m.json`. Match the tokenizer, layout and RoPE settings of the source model. Tensor shapes alone cannot validate these choices.
+Resume restores the model, optimizer, step and random states. Keep the same architecture, device type, precision, data, seed and schedule. Omit `--ce-chunk-rows` to reuse the saved setting. Older checkpoints resume with dense loss. To start a new schedule with fresh optimizer state, pass `--weights path/to/model.safetensors` instead. For example, use the downloaded Base weights with `configs/161m.json`. Match the tokenizer, layout and RoPE settings of the source model. Tensor shapes alone cannot validate these choices.
 
 ## Use an export in Transformers
 
@@ -94,6 +95,8 @@ inputs = tok("At dawn", return_tensors="pt")
 out = model.generate(**inputs, max_new_tokens=16, do_sample=False)
 print(tok.decode(out[0], skip_special_tokens=True))
 ```
+
+During cached generation, each sliding layer retains at most 31 previous keys and values per head. The current token completes its 32-token window. Full attention layers retain the entire prefix, and the export keeps a prefix padding mask for positions. Only the 67M preset uses sliding attention. To update an older export, run `export.py` again with a fresh output directory.
 
 ## How this relates to the preview
 

@@ -7,6 +7,8 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from .configuration_alloy import AlloyConfig
 
+SWA_HISTORY = 31  # 32 positions including the query itself.
+
 
 def causal_conv(x, taps, bias, history, valid):
     """Four depthwise taps, most recent first. Cache the last three inputs."""
@@ -199,14 +201,17 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
             full = attention_mask.bool()
             valid = full[:, -t:]
         mask = None
-        if past or attention_mask is not None:
+        if self.config.attention_layers and (past or attention_mask is not None):
             index = torch.arange(total, device=x.device)
             mask = full[:, None, None, :] & (index[-t:, None] >= index)
         sliding_mask = None
         if self.config.swa_layers:
-            index = torch.arange(total, device=x.device)
-            distance = index[-t:, None] - index
-            sliding_mask = full[:, None, None, :] & (distance >= 0) & (distance < 32)
+            # Keys cover the retained prefix plus all tokens in the current call.
+            prefix = min(start, SWA_HISTORY)
+            width = prefix + t
+            band = torch.ones((t, width), dtype=torch.bool, device=x.device)
+            band.tril_(prefix).triu_(prefix - SWA_HISTORY)
+            sliding_mask = full[:, None, None, -width:] & band
         head_dim = d // self.config.num_attention_heads
         freq = torch.arange(0, head_dim, 2, device=x.device, dtype=torch.float32)
         inv = 1.0 / (self.config.rope_theta ** (freq / head_dim))
@@ -221,8 +226,17 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
             hidden = self.norms1[i](x)
             history = past[i + 1] if past else None
             if isinstance(mixer, Attention):
-                attn_mask = sliding_mask if i in self.config.swa_layers else mask
+                sliding = i in self.config.swa_layers
+                if sliding and history and history[1].size(2) > SWA_HISTORY:
+                    # Also accept unbounded caches from earlier exports.
+                    hist, k, v = history
+                    history = hist, k[:, :, -SWA_HISTORY:], v[:, :, -SWA_HISTORY:]
+                attn_mask = sliding_mask if sliding else mask
                 y, state, values = mixer(hidden, history, valid, rope, attn_mask, v1)
+                if sliding and use_cache:
+                    # Clone after attention so slices cannot pin prefill/QKV storage.
+                    hist, k, v = state
+                    state = hist, k[:, :, -SWA_HISTORY:].clone(), v[:, :, -SWA_HISTORY:].clone()
                 if i == self.value_source:
                     v1 = values
             else:

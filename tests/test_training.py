@@ -100,6 +100,7 @@ class TrainingTest(unittest.TestCase):
         )
         for i, fraction in enumerate([0.5, 1, 1, 1, 0.505, 0.01], 1):
             self.assertAlmostEqual(learning_rate(opts, i), opts.lr * fraction)
+        self.assertEqual(opts.ce_chunk_rows, 1024)
 
     def test_resume_export(self):
         data = self.dir / "data.bin"
@@ -134,12 +135,14 @@ class TrainingTest(unittest.TestCase):
             train(arguments(opts + ["--out", str(dest)] + extra))
             return dest / "latest.pt"
 
-        whole = run("whole", [])
-        part = run("part", ["--stop-after", "1"])
+        chunked = ["--ce-chunk-rows", "7"]
+        whole = run("whole", chunked)
+        part = run("part", chunked + ["--stop-after", "1"])
         with self.assertRaisesRegex(ValueError, "settings or data"):
             run("bad", ["--resume", str(part), "--seed", "999"])
         final = run("resume", ["--resume", str(part)])
         a, b = load(whole), load(final)
+        self.assertEqual(b["identity"]["ce_chunk_rows"], 7)
         self.assertEqual(b["step"], 3)
         self.assertTrue(torch.equal(a["sampler"], b["sampler"]))
         for k, param in a["model"].items():
@@ -183,5 +186,9 @@ class TrainingTest(unittest.TestCase):
                 past = hf(ids[:, :31], use_cache=True).past_key_values
                 tail = hf(ids[:, 31:], past_key_values=past, use_cache=True)
                 torch.testing.assert_close(expected[:, 31:], tail.logits, rtol=1e-4, atol=1e-4)
+                for i in model.swa_indices:
+                    for kv in tail.past_key_values[i + 1][1:]:
+                        self.assertEqual(kv.size(2), 31)
+                        self.assertEqual(kv.untyped_storage().nbytes(), kv.nbytes)
         warm = run("warm", ["--weights", str(weights), "--optimizer", "adamw", "--stop-after", "1"])
         self.assertIsNotNone(load(warm)["initial_weights"])

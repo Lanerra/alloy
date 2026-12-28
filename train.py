@@ -14,6 +14,7 @@ from alloy._native.hybrid_muon import HybridMuonNS5
 from alloy.config import PORTABLE, ROOT, VOCAB, Config, load_weights
 from alloy.model import parameter_groups
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def arguments(argv=None):
@@ -30,6 +31,10 @@ def arguments(argv=None):
     p.add_argument("--stop-after", type=int, help="checkpoint early at this absolute step")
     p.add_argument("--seq-len", type=int, default=64)
     p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument(
+        "--ce-chunk-rows", type=int, default=argparse.SUPPRESS,
+        help="targets per vocabulary projection (1024 for new runs, 0 for dense loss)",
+    )
     p.add_argument("--accum", type=int, default=1, help="microbatches per update")
     p.add_argument("--lr", type=float, default=4.2e-4)
     p.add_argument("--warmup", type=int, default=0, help="linear warmup steps")
@@ -52,6 +57,10 @@ def arguments(argv=None):
         "--weights", type=Path, help="initialize from a compatible model.safetensors"
     )
     a = p.parse_args(argv)
+    if not hasattr(a, "ce_chunk_rows"):
+        a.ce_chunk_rows = None if a.resume else 1024
+    elif a.ce_chunk_rows < 0:
+        p.error("ce-chunk-rows must be nonnegative")
     if a.data is None:
         if a.resume or a.weights or a.out or a.steps or a.val:
             p.error("training requires --data, --out and --steps")
@@ -113,8 +122,26 @@ def learning_rate(args, step):
 def objective(model, data, rng, args):
     x, y = data.batch(args.batch_size, rng, args.device)
     with torch.autocast(args.device, dtype=torch.bfloat16, enabled=args.precision == "bf16"):
-        logits = model(x)
-        return F.cross_entropy(logits.flatten(0, 1), y.flatten())
+        rows = args.ce_chunk_rows
+        if not rows or y.numel() <= rows:
+            return F.cross_entropy(model(x).flatten(0, 1), y.flatten())
+
+        hidden = model.forward_hidden(x).flatten(0, 1)
+
+        def chunk_loss(h, targets):
+            return F.cross_entropy(model.lm_head(h), targets, reduction="sum")
+
+        # Recompute the deterministic head and CE during backward. Simply splitting
+        # logits would keep every chunk's softmax activations alive until then.
+        losses = []
+        for h, targets in zip(hidden.split(rows), y.flatten().split(rows)):
+            if torch.is_grad_enabled():
+                loss = checkpoint(chunk_loss, h, targets, use_reentrant=False,
+                                  preserve_rng_state=False)
+            else:
+                loss = chunk_loss(h, targets)
+            losses.append(loss)
+        return torch.stack(losses).sum() / y.numel()
 
 
 @torch.no_grad()
@@ -151,6 +178,7 @@ def train(a):
             "steps",
             "seq_len",
             "batch_size",
+            "ce_chunk_rows",
             "accum",
             "lr",
             "warmup",
@@ -176,6 +204,10 @@ def train(a):
         state = torch.load(a.resume, map_location="cpu", weights_only=True, mmap=True)
         # Older 161M checkpoints predate the optional sharing and value-residual flags.
         state["identity"]["config"] = asdict(Config(**state["identity"]["config"]))
+        # Runs saved before chunking used the dense reduction.
+        saved_rows = state["identity"].setdefault("ce_chunk_rows", 0)
+        if a.ce_chunk_rows is None:
+            a.ce_chunk_rows = identity["ce_chunk_rows"] = saved_rows
         if state["identity"] != identity:
             raise ValueError("training settings or data differ from checkpoint")
         start = state["step"]
