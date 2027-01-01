@@ -96,7 +96,11 @@ out = model.generate(**inputs, max_new_tokens=16, do_sample=False)
 print(tok.decode(out[0], skip_special_tokens=True))
 ```
 
-During cached generation, each sliding layer retains at most 31 previous keys and values per head. The current token completes its 32-token window. Full attention layers retain the entire prefix, and the export keeps a prefix padding mask for positions. Only the 67M preset uses sliding attention. To update an older export, run `export.py` again with a fresh output directory.
+Exports return logits by default. Pass unshifted labels with the same shape as the token IDs and set ignored positions to `-100`. The loss averages over all valid next-token targets, even when you request just the last logit with `logits_to_keep=1`. A batch with no valid targets returns zero loss. Skip such batches if you also want to avoid an optimizer update.
+
+For lower-memory fine-tuning or validation, use `model(input_ids=ids, labels=labels, loss_only=True)`. This skips the returned logits, disables caching by default and projects up to `ce_chunk_rows=1024` targets at once. With gradients enabled, long recurrent layers recompute 64-token blocks during backward to reduce saved state. This trades extra computation for memory.
+
+Sliding attention processes up to 256 queries per block with 31 preceding keys. During cached generation, each sliding layer retains at most 31 previous keys and values per head. The current token completes its 32-token window. Full attention layers retain the entire prefix, and the export keeps a prefix padding mask for positions. Only the 67M preset uses sliding attention. To update an older export, run `export.py` again with a fresh output directory.
 
 ## How this relates to the preview
 
