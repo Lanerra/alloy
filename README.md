@@ -117,3 +117,12 @@ python -m unittest discover -s tests -v
 The tests check both preset geometries, a custom architecture, causality, data preparation, training, resume and export. Installing `transformers==4.57.6` also enables an offline comparison of exported logits. Tests use temporary files and CPU execution.
 
 [Apache License 2.0](LICENSE)
+
+### Full attention and padding
+
+For an unpadded prompt, omit `attention_mask` when possible. The exported
+Transformers model also recognizes an all-ones mask on eager multi-token
+prefill. Checking an explicit mask can synchronize an accelerator once per
+prefill. During compilation or CUDA graph capture it skips the host check.
+Keep the padding mask for mixed-length batches. Existing exports retain their
+own modeling code until exported again.

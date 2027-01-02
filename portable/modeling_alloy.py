@@ -291,21 +291,30 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
                 raise ValueError("Supply a 2D padding mask covering the full prefix.")
             full = attention_mask.bool()
             valid = full[:, -t:]
+        # Only reduce an explicit prefill mask. Do not synchronize on each
+        # decode token or discard a padded history when new tokens are valid.
+        all_valid = not past and attention_mask is None
+        if (not past and t > 1 and attention_mask is not None
+                and not torch.compiler.is_compiling()
+                and (not x.is_cuda or not torch.cuda.is_current_stream_capturing())):
+            all_valid = bool(full.all())
+            if all_valid:
+                valid = None
         mask = None
-        if self.config.attention_layers and (past or attention_mask is not None):
+        if self.config.attention_layers and not all_valid:
             mask = full[:, None, None, :]
             if t > 1:
                 index = torch.arange(total, device=x.device)
                 mask = mask & (index[-t:, None] >= index)
         sliding_mask = None
         if self.config.swa_layers:
-            sliding_mask = sliding_blocks(full, start, t, padded=bool(past) or attention_mask is not None)
+            sliding_mask = sliding_blocks(full, start, t, padded=not all_valid)
         head_dim = d // self.config.num_attention_heads
         freq = torch.arange(0, head_dim, 2, device=x.device, dtype=torch.float32)
         inv = 1.0 / (self.config.rope_theta ** (freq / head_dim))
         if t == 1:
             pos = full.sum(1, keepdim=True).sub_(1).clamp_min_(0)
-        elif not past and attention_mask is None:
+        elif all_valid:
             pos = torch.arange(t, device=x.device)[None]
         else:
             pos = (full.cumsum(1)[:, -t:] - 1).clamp_min_(0)
