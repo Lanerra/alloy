@@ -238,12 +238,32 @@ class SwiGLU(nn.Module):
         return self.down(F.silu(gate) * up)
 
 
+class _ShiftedLabelCollator:
+    """Make pre-shift and post-shift target counts agree for Trainer."""
+
+    def __init__(self, collate):
+        self.collate = collate
+
+    def __call__(self, features):
+        batch = self.collate(features)
+        if batch.get("labels") is None:
+            return batch
+        # Labels can alias input_ids or be owned by the dataset.
+        labels = batch["labels"].clone()
+        labels[:, :1] = -100
+        return {**batch, "labels": labels}
+
+
 class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
     config_class = AlloyConfig
     _is_stateful = True
     _tied_weights_keys = ["lm_head.weight"]
-    # Trainer handles accumulation. This model averages over valid shifted labels.
-    accepts_loss_kwargs = False
+    accepts_loss_kwargs = True
+
+    @staticmethod
+    def trainer_collator(collate):
+        """Wrap the final collator before Trainer counts an accumulation window."""
+        return _ShiftedLabelCollator(collate)
 
     def __init__(self, config):
         super().__init__(config)
@@ -285,7 +305,7 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
     def _reorder_cache(past_key_values, beam_idx):
         return tuple(tuple(x.index_select(0, beam_idx) for x in layer) for layer in past_key_values)
 
-    def _chunked_loss(self, hidden, targets, rows):
+    def _chunked_loss_sum(self, hidden, targets, rows):
         def project_and_sum(h, y):
             return F.cross_entropy(self.lm_head(self.final_norm(h)).float(), y, reduction="sum")
 
@@ -302,12 +322,16 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
             else:
                 value = project_and_sum(h, y)
             losses.append(value)
-        return torch.stack(losses).sum() / labels.ne(-100).sum().clamp_min(1)
+        return torch.stack(losses).sum()
 
     def forward(self, input_ids=None, attention_mask=None, past_key_values=None,
                 inputs_embeds=None, use_cache=None, return_dict=None, labels=None,
-                logits_to_keep=0, loss_only=False, ce_chunk_rows=1024, **kwargs):
-        """Logit selection controls output only. Loss covers all valid next-token targets."""
+                logits_to_keep=0, loss_only=False, ce_chunk_rows=1024, num_items_in_batch=None, **kwargs):
+        """Loss covers all valid shifted labels regardless of logit selection.
+
+        num_items_in_batch counts valid shifted targets across the entire
+        accumulation window. Without it, return this forward's token mean.
+        """
         if labels is not None and (type(ce_chunk_rows) is not int or ce_chunk_rows < 1):
             raise ValueError("ce_chunk_rows must be a positive integer.")
         if loss_only:
@@ -406,9 +430,17 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
             ):
                 total_loss = F.cross_entropy(logits[:, :-1].float().flatten(0, 1),
                                              targets.reshape(-1), reduction="sum")
-                loss = total_loss / targets.ne(-100).sum().clamp_min(1)
             else:
-                loss = self._chunked_loss(x, targets, ce_chunk_rows)
+                total_loss = self._chunked_loss_sum(x, targets, ce_chunk_rows)
+            if num_items_in_batch is None:
+                count = targets.ne(-100).sum()
+            else:
+                # Trainer owns any cross-device reduction and DDP compensation.
+                count = torch.as_tensor(num_items_in_batch, device=total_loss.device)
+                if count.numel() != 1:
+                    raise ValueError("num_items_in_batch must be a single shifted target count.")
+                count = count.reshape(())
+            loss = total_loss / count.clamp_min(1)
         output = CausalLMOutputWithPast(loss=loss, logits=logits,
                                        past_key_values=tuple(cache) if use_cache else None)
         return output.to_tuple() if return_dict is False else output

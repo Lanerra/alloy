@@ -135,3 +135,28 @@ recomputes explicit masks as needed. The native packing helper also accepts
 Existing callers that request the default dense document mask keep its
 tensor interface. Full attention still uses quadratic arithmetic, and the
 full-attention KV cache grows with context length.
+
+### Gradient accumulation with Transformers Trainer
+
+When microbatches contain different numbers of valid targets, use a single
+denominator for the accumulation window. Wrap your existing **final** collator
+so Trainer versions that count labels before shifting (including 4.57.6)
+exclude column zero. This also works when Trainer counts after shifting.
+
+```python
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_dataset,
+    data_collator=model.trainer_collator(data_collator),
+)
+```
+
+The wrapper copies labels and sets their first column to `-100`. Your
+collator still owns padding, prompt and document-boundary exclusions.
+Without this step, pre-shift counters overcount whenever column zero is
+supervised. For a custom training loop, pass `num_items_in_batch` equal to
+the sum of `(labels[:, 1:] != -100).sum()` over the entire window on each
+forward. Sum the resulting gradients without dividing again by the number
+of microbatches. Omit the count for the usual per-forward mean. Trainer
+handles device averaging when configured to average tokens across devices.
