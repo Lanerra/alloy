@@ -8,6 +8,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .. import field
+from .global_attention import PackedAttention, bounded_attention, packed_attention, segmented_attention
 
 DECAY_BIAS_SCHEDULE = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.2, 8.5)
 
@@ -96,7 +97,8 @@ def build_pack_context(
     *,
     need_attn: bool = True,
     need_swa: bool = True,
-) -> dict[str, torch.Tensor | None]:
+    compact_attention: bool = False,
+) -> dict[str, PackedAttention | torch.Tensor | None]:
     """Construct zero-leakage boundary masks and per-conversation positions for packed sequences."""
     b, t = doc_id.shape
     d_pad = F.pad(doc_id, (3, 0), value=-2)
@@ -106,7 +108,9 @@ def build_pack_context(
     field_keep = (pos_id > 0).to(torch.float32)
 
     attn_mask = None
-    if need_attn:
+    if need_attn and compact_attention:
+        attn_mask = packed_attention(doc_id)
+    elif need_attn:
         tril = torch.tril(torch.ones((t, t), device=doc_id.device, dtype=torch.bool))
         attn_mask = ((doc_id[:, :, None] == doc_id[:, None, :]) & tril.unsqueeze(0)).unsqueeze(1)
 
@@ -1215,7 +1219,7 @@ class RotaryFullAttention(nn.Module):
         self,
         x: torch.Tensor,
         pos_id: torch.Tensor | None = None,
-        attn_mask: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | PackedAttention | None = None,
         conv_m1: torch.Tensor | None = None,
         conv_m2: torch.Tensor | None = None,
         conv_m3: torch.Tensor | None = None,
@@ -1235,7 +1239,9 @@ class RotaryFullAttention(nn.Module):
             q = self.q_norm(q)
             k = self.k_norm(k)
         q, k = self.rope(q, k, pos_id=pos_id)
-        if attn_mask is not None:
+        if isinstance(attn_mask, PackedAttention):
+            y = segmented_attention(q, k, v, attn_mask)
+        elif attn_mask is not None:
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         else:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
@@ -1278,16 +1284,7 @@ class RotaryFullAttention(nn.Module):
         elif start_pos == 0 and key_valid_mask is None:
             y = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=True)
         else:
-            q_idx = torch.arange(start_pos, end_pos, device=q.device)[:, None]
-            k_idx = torch.arange(end_pos, device=q.device)[None, :]
-            causal = (k_idx <= q_idx)[None, None, :, :]
-            if key_valid_mask is not None:
-                mask = causal & key_valid_mask[:, None, None, :end_pos]
-                diag = (k_idx == q_idx)[None, None, :, :]
-                mask = mask | (~mask.any(dim=-1, keepdim=True) & diag)
-            else:
-                mask = causal
-            y = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask, is_causal=False)
+            y = bounded_attention(q, k_all, v_all, valid=key_valid_mask)
         return self.out(y.transpose(1, 2).contiguous().view(b, t, c))
 
     def forward_cached(
@@ -1326,7 +1323,7 @@ class V1CaptureFullAttention(RotaryFullAttention):
         self,
         x: torch.Tensor,
         pos_id: torch.Tensor | None = None,
-        attn_mask: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | PackedAttention | None = None,
         conv_m1: torch.Tensor | None = None,
         conv_m2: torch.Tensor | None = None,
         conv_m3: torch.Tensor | None = None,
@@ -1347,7 +1344,9 @@ class V1CaptureFullAttention(RotaryFullAttention):
             q = self.q_norm(q)
             k = self.k_norm(k)
         q, k = self.rope(q, k, pos_id=pos_id)
-        if attn_mask is not None:
+        if isinstance(attn_mask, PackedAttention):
+            y = segmented_attention(q, k, v, attn_mask)
+        elif attn_mask is not None:
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         else:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
@@ -1440,7 +1439,7 @@ class V1InjectFullAttention(RotaryFullAttention):
         self,
         x: torch.Tensor,
         pos_id: torch.Tensor | None = None,
-        attn_mask: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | PackedAttention | None = None,
         v1: torch.Tensor | None = None,
         conv_m1: torch.Tensor | None = None,
         conv_m2: torch.Tensor | None = None,
@@ -1462,7 +1461,9 @@ class V1InjectFullAttention(RotaryFullAttention):
             q = self.q_norm(q)
             k = self.k_norm(k)
         q, k = self.rope(q, k, pos_id=pos_id)
-        if attn_mask is not None:
+        if isinstance(attn_mask, PackedAttention):
+            y = segmented_attention(q, k, v, attn_mask)
+        elif attn_mask is not None:
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
         else:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)

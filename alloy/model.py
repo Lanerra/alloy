@@ -521,8 +521,19 @@ class AlloyModel(nn.Module):
             if valid_mask.shape != (b, t):
                 raise ValueError(f'valid_mask shape {tuple(valid_mask.shape)} != {(b, t)}')
             valid_mask = valid_mask.to(device=tokens.device, dtype=torch.bool)
-            if t > 1 and bool((valid_mask[:, :-1] & (~valid_mask[:, 1:])).any()):
-                raise ValueError('forward_cached requires left-padded or all-valid masks; right padding is unsupported')
+            if t > 1:
+                # Fold the all-valid check into the existing validation sync.
+                right = (valid_mask[:, :-1] & ~valid_mask[:, 1:]).any()
+                if torch.compiler.is_compiling() or (
+                    tokens.is_cuda and torch.cuda.is_current_stream_capturing()
+                ):
+                    torch._assert_async(~right, 'right padding is unsupported')
+                else:
+                    invalid, complete = torch.stack((right, valid_mask.all())).tolist()
+                    if invalid:
+                        raise ValueError('forward_cached requires left-padded or all-valid masks; right padding is unsupported')
+                    if complete and cache.key_valid_mask is None:
+                        valid_mask = None
         if t == 0:
             x = self.embedding(tokens)
             if self.embed_norm is not None:

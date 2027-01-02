@@ -124,6 +124,52 @@ class DeltaField(nn.Module):
         return torch.stack(reads, 1), state
 
 
+# Bound the query dimension of explicit masks, including during backward.
+_QUERY_TILE = 128
+
+
+def _prefix_tile(q, k, v, valid):
+    # Keys were truncated at the last query. Align queries to the right edge.
+    end, count = k.size(2), q.size(2)
+    keys = torch.arange(end, device=q.device)
+    allowed = keys[-count:, None] >= keys
+    if valid is not None:
+        allowed = allowed & valid[:, None, None, :end]
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=allowed)
+
+
+def _full_attention(q, k, v, mask):
+    count, total = q.size(2), k.size(2)
+    if count == 1:
+        valid = None if mask is None else mask[:, None, None, :]
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=valid, is_causal=False)
+    if mask is None and count == total:
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=None, is_causal=True)
+    if isinstance(mask, tuple):
+        # Eager left-padded prefill. Invalid prefix queries have zero output.
+        rows = []
+        for i, start in enumerate(mask):
+            suffix = (slice(i, i + 1), slice(None), slice(start, None))
+            result = F.scaled_dot_product_attention(q[suffix], k[suffix], v[suffix], is_causal=True)
+            rows.append(F.pad(result, (0, 0, start, 0)))
+        return torch.cat(rows, dim=0)
+
+    # Works with dynamic padding, noncontiguous validity and cached chunks.
+    # Build the mask *inside* checkpoint to avoid saving every tile for backward.
+    backward = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+    parts = []
+    for lo in range(0, count, _QUERY_TILE):
+        hi = min(lo + _QUERY_TILE, count)
+        end = total - count + hi
+        args = (q[:, :, lo:hi], k[:, :, :end], v[:, :, :end], mask)
+        if backward:
+            y = checkpoint(_prefix_tile, *args, use_reentrant=False, preserve_rng_state=False)
+        else:
+            y = _prefix_tile(*args)
+        parts.append(y)
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+
+
 class Attention(nn.Module):
     def __init__(self, config, *, sliding=False, inject=False):
         super().__init__()
@@ -167,7 +213,7 @@ class Attention(nn.Module):
                 k = k[:, :, -SWA_HISTORY:].clone()
                 v = v[:, :, -SWA_HISTORY:].clone()
         else:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
+            y = _full_attention(q, k, v, mask)
             if use_cache and not past and self.v1_gate is None:
                 # Own V without pinning packed QKV. Decode and injection already
                 # allocate separate values. Reuse the compact copy for V1 too.
@@ -291,21 +337,21 @@ class AlloyForCausalLM(PreTrainedModel, GenerationMixin):
                 raise ValueError("Supply a 2D padding mask covering the full prefix.")
             full = attention_mask.bool()
             valid = full[:, -t:]
-        # Only reduce an explicit prefill mask. Do not synchronize on each
-        # decode token or discard a padded history when new tokens are valid.
+        # One host read per explicitly masked eager prefill, never per layer
+        # or decode token. Graphs take the shape-static tiled path instead.
         all_valid = not past and attention_mask is None
+        mask = None if all_valid else full
         if (not past and t > 1 and attention_mask is not None
                 and not torch.compiler.is_compiling()
                 and (not x.is_cuda or not torch.cuda.is_current_stream_capturing())):
-            all_valid = bool(full.all())
+            # A row containing valid -> invalid has holes or right padding.
+            irregular = (full[:, :-1] & ~full[:, 1:]).any(dim=1)
+            starts = tuple((~full).sum(dim=1).masked_fill(irregular, -1).tolist())
+            all_valid = all(start == 0 for start in starts)
             if all_valid:
-                valid = None
-        mask = None
-        if self.config.attention_layers and not all_valid:
-            mask = full[:, None, None, :]
-            if t > 1:
-                index = torch.arange(total, device=x.device)
-                mask = mask & (index[-t:, None] >= index)
+                valid = mask = None
+            elif all(0 <= start < t for start in starts):
+                mask = starts
         sliding_mask = None
         if self.config.swa_layers:
             sliding_mask = sliding_blocks(full, start, t, padded=not all_valid)

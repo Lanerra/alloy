@@ -126,3 +126,12 @@ prefill. Checking an explicit mask can synchronize an accelerator once per
 prefill. During compilation or CUDA graph capture it skips the host check.
 Keep the padding mask for mixed-length batches. Existing exports retain their
 own modeling code until exported again.
+
+For left-padded batches the portable model can prefill each valid suffix
+separately. Irregular masks and cached multi-token chunks use up to 128
+queries per attention call with the correct prefix offset. Backward
+recomputes explicit masks as needed. The native packing helper also accepts
+`compact_attention=True` for document-aware segmentation or bounded tiles.
+Existing callers that request the default dense document mask keep its
+tensor interface. Full attention still uses quadratic arithmetic, and the
+full-attention KV cache grows with context length.
